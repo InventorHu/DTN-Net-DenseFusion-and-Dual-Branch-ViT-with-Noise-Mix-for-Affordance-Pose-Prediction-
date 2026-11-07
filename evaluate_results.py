@@ -1,8 +1,21 @@
 import numpy as np
 import pickle
 import argparse
-from scipy.spatial.distance import cdist
+import sys
 from scipy.spatial.transform import Rotation as R
+
+
+def load_pickle_compat(path):
+    """Load NumPy 1.x/2.x-generated pickle files in either NumPy series."""
+    try:
+        import numpy._core  # noqa: F401
+    except ImportError:
+        sys.modules.setdefault('numpy._core', np.core)
+        sys.modules.setdefault('numpy._core.multiarray', np.core.multiarray)
+        sys.modules.setdefault('numpy._core.numeric', np.core.numeric)
+        sys.modules.setdefault('numpy._core._multiarray_umath', np.core._multiarray_umath)
+    with open(path, 'rb') as stream:
+        return pickle.load(stream)
 
 # --------------------------
 # 1. Affordance Evaluation (with division-by-zero protection)
@@ -37,9 +50,15 @@ def affordance_eval(affordance_list, result):
             prediction = shape['result'][affordance][0]
             
             num_appearances[affordance] += 1
+            if label.shape != prediction.shape:
+                raise ValueError(
+                    f"Shape mismatch for {affordance}: label={label.shape}, "
+                    f"prediction={prediction.shape}"
+                )
+            point_count = label.size
             num_correct += np.sum(label == prediction)
-            num_all += 2048
-            num_points[affordance] += 2048
+            num_all += point_count
+            num_points[affordance] += point_count
             num_label_points[affordance] += np.sum(label == 1.0)
             num_correct_fg_points[affordance] += np.sum((label == 1.0) & (prediction == 1.0))
             num_correct_bg_points[affordance] += np.sum((label == 0.0) & (prediction == 0.0))
@@ -69,47 +88,73 @@ def affordance_eval(affordance_list, result):
     return mIoU, Acc, mAcc
 
 # --------------------------
-# 2. Pose Evaluation (identical to original version)
+# 2. Pose Evaluation — simple quaternion+translation L2 (早期版本)
 # --------------------------
+
+def _quat_trans_distance(gt_poses, pred_poses):
+    """
+    计算 GT(g,7) 与 Pred(p,7) 之间的 7D 距离矩阵 [g, p]。
+    前4维为四元数，采用 min(||q1-q2||, ||q1+q2||) 处理 double-cover；
+    后3维为平移，L2 距离。
+    最终合并为欧氏距离。
+    """
+    gt_quat = gt_poses[:, np.newaxis, :4]   # [g, 1, 4]
+    gt_trans = gt_poses[:, np.newaxis, 4:]  # [g, 1, 3]
+    pred_quat = pred_poses[np.newaxis, :, :4]   # [1, p, 4]
+    pred_trans = pred_poses[np.newaxis, :, 4:]  # [1, p, 3]
+
+    # 四元数双覆盖: dist_quat = min(||q1 - q2||, ||q1 + q2||)
+    diff_sub = gt_quat - pred_quat           # [g, p, 4]
+    diff_add = gt_quat + pred_quat           # [g, p, 4]
+    dist_quat_sq = np.minimum(
+        np.sum(diff_sub ** 2, axis=-1),
+        np.sum(diff_add ** 2, axis=-1)
+    )
+
+    # 平移部分
+    diff_trans = gt_trans - pred_trans       # [g, p, 3]
+    dist_trans_sq = np.sum(diff_trans ** 2, axis=-1)
+
+    return np.sqrt(dist_quat_sq + dist_trans_sq)
+
+
 def pose_eval(result):
     """
-    Evaluate 6DoF pose estimation performance.
-    Matches original implementation exactly — no modifications.
-    Args:
-        result: loaded result dictionary
-    Returns:
-        mESM: mean Euclidean distance minimum
-        mCR: mean recall rate (distance <= 0.2)
+    用四元数+平移的 L2 距离评估 pose（处理四元数 double-cover）。
+    GT 从 4×4 矩阵转为 [quat4, trans3] = 7D；
+    Pred 从 [axis-angle3, trans3] 转为 [quat4, trans3] = 7D。
     """
     all_min_dist = []
     all_rate = []
-    
     for obj in result:
         for affordance in obj['affordance']:
-            # Convert GT rotation matrices to quaternions + translation
-            gt_poses = []
-            for pose_mat in obj['pose'][affordance]:
-                quat = R.from_matrix(pose_mat[:3, :3]).as_quat()
-                trans = pose_mat[:3, 3]
-                gt_poses.append(np.concatenate([quat, trans]))
-            gt_poses = np.array(gt_poses)
-            
-            pred_poses = obj['result'][affordance][1]
-            
-            # Compute pose distance matrix
-            distances = cdist(gt_poses, pred_poses)
-            # Recall rate: distance <= 0.2
-            recall = np.sum(np.any(distances <= 0.2, axis=1)) / len(gt_poses)
-            all_rate.append(recall)
-            
-            # Minimum L2 distance between GT and predictions
-            l2_dists = np.sqrt(np.sum((gt_poses[:, None, :] - pred_poses) ** 2, axis=2))
-            min_dist = np.min(l2_dists)
-            
-            # Filter unstable cases (original logic preserved)
-            if min_dist <= 1.0:
-                all_min_dist.append(min_dist)
-    
+            gt_matrices = obj['pose'][affordance]
+            pred_raw = obj['result'][affordance][1]  # (n, 6) [axis-angle3, trans3]
+
+            if len(gt_matrices) == 0 or len(pred_raw) == 0:
+                continue
+
+            # GT: 4×4 → [quat4, trans3]
+            gt_poses = np.array([
+                np.concatenate((R.from_matrix(p[:3, :3]).as_quat(), p[:3, 3]), axis=0)
+                for p in gt_matrices
+            ])
+            # Pred: [aa3, trans3] → [quat4, trans3]
+            pred_quats = R.from_rotvec(pred_raw[:, :3]).as_quat()
+            pred_poses = np.concatenate([pred_quats, pred_raw[:, 3:6]], axis=1)
+
+            # 距离矩阵（处理四元数 double-cover）
+            distances = _quat_trans_distance(gt_poses, pred_poses)  # [n_gt, n_pred]
+
+            # Coverage rate: GT 中被至少一个预测覆盖的比例（阈值 0.2）
+            rate = np.sum(np.any(distances <= 0.2, axis=1)) / len(gt_matrices)
+            all_rate.append(rate)
+
+            # ESM: 两组 pose 之间的最小 L2 距离（丢弃太远的对）
+            min_distance = np.min(distances)
+            if min_distance <= 1.0:
+                all_min_dist.append(min_distance)
+
     mESM = np.mean(np.array(all_min_dist)) if all_min_dist else 0.0
     mCR = np.mean(np.array(all_rate)) if all_rate else 0.0
     return mESM, mCR
@@ -132,8 +177,7 @@ def main():
     ]
 
     # Load full detection results
-    with open(args.result, 'rb') as f:
-        result = pickle.load(f)
+    result = load_pickle_compat(args.result)
     
     # Run evaluation
     mIoU, Acc, mAcc = affordance_eval(AFFORDANCE_LIST, result)

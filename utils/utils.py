@@ -2,6 +2,16 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import random
+import os
+
+
+class DummyLogger():
+    """空日志器：非主进程用，所有写操作不产生任何输出."""
+    def cprint(self, text):
+        pass
+
+    def close(self):
+        pass
 
 
 class IOStream():
@@ -50,8 +60,21 @@ class PN2_BNMomentum(object):
         return
 
 
-def set_random_seed(seed):
+def set_random_seed(seed, deterministic=True):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    if deterministic:
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+
+
+def seed_worker(worker_id):
+    """Seed NumPy and Python RNGs inside each DataLoader worker."""
+    worker_seed = torch.initial_seed() % (2**32)
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)

@@ -8,7 +8,7 @@ class ThreeDAPDataset(Dataset):
     """_summary_
     This class is for the data loading.
     """
-    def __init__(self, data_path, mode):
+    def __init__(self, data_path, mode, split_seed=42):
         """_summary_
 
         Args:
@@ -17,6 +17,7 @@ class ThreeDAPDataset(Dataset):
         super().__init__()
         self.data_path = data_path
         self.mode = mode
+        self.split_seed = int(split_seed)
         if self.mode in ["train", "val", "test"]:
             self._load_data()
         else:
@@ -26,8 +27,11 @@ class ThreeDAPDataset(Dataset):
         self.all_data = []
         
         with open(self.data_path, "rb") as f:
-            data = pkl.load(f)
-        random.shuffle(data)
+            data = list(pkl.load(f))
+
+        # Use a local RNG so all modes share one deterministic permutation
+        # without mutating Python's process-wide random state.
+        random.Random(self.split_seed).shuffle(data)
         
         if self.mode == "train": data = data[:int(0.7*len(data))]
         elif self.mode == "val": data = data[int(0.7*len(data)):int(0.8*len(data))]
@@ -42,7 +46,7 @@ class ThreeDAPDataset(Dataset):
                         "coordinate": data_point["full_shape"]["coordinate"],   # point cloud coordinate
                         "affordance": affordance,
                         "affordance label": data_point["full_shape"]["label"][affordance],
-                        "rotation": R.from_matrix(pose[:3, :3]).as_quat(),
+                        "rotation": R.from_matrix(pose[:3, :3]).as_rotvec(),
                         "translation": pose[:3, 3]
                     }
                     self.all_data.append(new_data_dict)

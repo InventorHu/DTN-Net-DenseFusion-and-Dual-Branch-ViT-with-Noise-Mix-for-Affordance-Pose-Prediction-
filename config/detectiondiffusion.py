@@ -1,35 +1,27 @@
 import os
 import torch
-from os.path import join as opj
-from utils import PN2_BNMomentum, PN2_Scheduler
+from pathlib import Path
+from utils import PN2_BNMomentum
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 exp_name = 'detectiondiffusion'
 seed = 1
-log_dir = opj("./log/", exp_name)
-try:
-    os.makedirs(log_dir)
-except:
-    print('Logging Dir is already existed!')
+log_dir = os.getenv("PTN_LOG_DIR", str(REPO_ROOT / "log" / exp_name))
+os.makedirs(log_dir, exist_ok=True)
 
-# # 正确配置1：使用基础余弦退火
-# scheduler = dict(
-#     type='cosine',
-#     T_max=100,   
-#     eta_min=1e-5
-# )
-
-scheduler = None
+scheduler = dict(
+    type='cosine',
+    T_max=200,
+    eta_min=1e-5
+)
 
 optimizer = dict(
-    type='adamw',  # 改用AdamW
-    lr=3e-4,
+    type='adam',
+    lr=0.00015,
     betas=(0.9, 0.999),
-    weight_decay=5e-4,  # 增强正则化
-    layer_wise_lr={      # 分层学习率
-        'cross_attn': 1e-4,
-        'cond_proj': 5e-4,
-        'default': 3e-4
-    }
+    eps=1e-08,
+    weight_decay=1e-5,
 )
 
 model = dict(
@@ -37,21 +29,43 @@ model = dict(
     device=torch.device('cuda'),
     background_text='none',
     betas=[1e-4, 0.02],
-    n_T=1000,
+    n_T=90,
     drop_prob=0.01,
     weights_init='default_init',
+    schedule='cosine',
+    d_model=128,
+    num_layers=2,
+    nhead=4,
+    clip_model_path=os.getenv(
+        "PTN_CLIP_WEIGHTS",
+        str(REPO_ROOT / "pre-trained_model" / "open_clip_pytorch_model.bin"),
+    ),
 )
+
 
 training_cfg = dict(
     model=model,
-    batch_size=30,  # 增大batch_size（需根据显存调整）
-    epoch=200,      # 延长训练周期
-    gpu='2',
+    batch_size=32,   # Per-GPU batch size. Effective DDP batch = batch_size * GPU count.
+    epoch=200,
+    gpu='0',
     workflow=dict(train=1),
-    bn_momentum=PN2_BNMomentum(origin_m=0.1, m_decay=0.4, step=30),  # 减缓BN衰减
-    grad_clip=dict(max_norm=1.0),  # 新增梯度裁剪
+    bn_momentum=PN2_BNMomentum(origin_m=0.1, m_decay=0.4, step=30),
+    grad_clip=dict(max_norm=1.0),
+    val_freq=1,
+    n_sample_val=200,
+    guide_w1=0.8,
+    guide_w2=0.8,
+    pose_loss_weight=1,
+    val_start_epoch=170,
+    num_workers=8,
+    deterministic=True,
+    afford_dropout_warmup=30,
+    afford_dropout_start=0.5,
+    geo_k=5,
 )
 
+
 data = dict(
-    data_path="/home/coop/HuWei/original_model/30D_point_model/full_shape_release.pkl",
+    data_path=os.getenv("PTN_DATA_PATH", str(REPO_ROOT / "full_shape_release.pkl")),
+    split_seed=42,
 )

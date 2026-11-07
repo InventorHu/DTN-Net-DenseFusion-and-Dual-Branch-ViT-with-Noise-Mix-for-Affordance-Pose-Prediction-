@@ -1,51 +1,75 @@
 <div align="center">
 
-# PTN-Net: Point Transformer Noise Fusion Network for Affordance-Pose Prediction in 3D Point Cloud
+# PTN-Net
 
+**Point Transformer Noise Fusion Network for Affordance-Pose Prediction in 3D Point Clouds**
 
-<img src="./assets/overall.png" width="600">
+PTN-Net jointly predicts language-conditioned affordance regions and corresponding
+6-DoF poses from 3D point clouds.
 
-To address the task of language-driven affordance-pose detection in 3D point clouds. Our method simultaneously detect open-vocabulary affordances and generate affordance-specific 6-DoF poses. We present PTN-Net, a new method for affordance-pose joint learning. Given the captured 3D point cloud of an object and a set of affordance labels conveyed through natural language texts, our objective is to jointly produce both the relevant affordance regions and the appropriate pose configurations that facilitate the affordances.
+<video src="assets/demo.mp4" controls width="100%"></video>
+
+[▶ Watch the demo video](assets/demo.mp4)
 
 </div>
 
+## Environment
 
-## 1. Environment deployment
-We strongly encourage you to create a separate conda environment.
+The provided environment uses Python 3.8, PyTorch 2.0.1, and CUDA 11.8.
 
-    conda create -n affpose python=3.8
-    conda activate affpose
-    conda install pip
-    pip install -r requirements.txt
+```bash
+git clone https://github.com/InventorHu/PTN-Net.git
+cd PTN-Net
 
-## 2. Dataset
-Our 3DAP dataset is full_shape_release.pkl .
+conda env create -f environment.yml
+conda activate ptn-net
+```
 
-## 3. Training
-Current framework supports training on a single GPU. Followings are the steps for training our method with configuration file ```config/detectiondiffusion.py```.
+## Pretrained Models
 
-* In ```config/detectiondiffusion.py```, change the value of ```data_path``` to your downloaded pickle file.
-* Change other hyperparameters if needed.
-* Run the following command to start training:
+Download the pretrained text encoder and PTN-Net checkpoint from
+[Google Drive](https://drive.google.com/drive/folders/1nyfqMzwksW-tf6ZIKK9UAZ6u5r3YJmsl?usp=drive_link).
 
-		python3 train.py --config ./config/detectiondiffusion.py
+Place the downloaded files as follows:
 
-## 4. Open-Vocabulary Testing
-Executing the following command for testing of your trained model:
+```text
+PTN-Net/
+├── full_shape_release.pkl
+├── pre-trained_model/
+│   └── open_clip_pytorch_model.bin
+└── log/
+    └── detectiondiffusion/
+        └── best_model.t7
+```
 
-    python3 detect.py --config <your configuration file> --checkpoint <your  trained model checkpoint> --test_data <test data in the 3DAP dataset>
+## Inference
 
-Note that we current generate 2000 poses for each affordance-object pair.
-The guidance scale is currently set to 0.5. Feel free to change these hyperparameters according to your preference.
+Run inference on the test split:
 
-The result will be saved to a ```result.pkl``` file.
+```bash
+python detect.py \
+  --config config/detectiondiffusion.py \
+  --checkpoint log/detectiondiffusion/best_model.t7 \
+  --test_data full_shape_release.pkl \
+  --output log/detectiondiffusion/result.pkl
+```
 
-## 5. Visualization
-To visuaize the result of affordance detection and pose estimation, execute the following script:
+The predictions are saved to `log/detectiondiffusion/result.pkl`.
 
-                python3 visualize.py --result_file <your result pickle file>
+## Evaluation
 
-## 6.Model_valuation
-We prepared the evaluate_results.py to test the results and calculate the metrics.
+```bash
+python evaluate_results.py \
+  --result log/detectiondiffusion/result.pkl
+```
 
-                python3 evaluate_results.py ----result   <Path to result .pkl file>
+## Visualization
+
+```bash
+python visualize.py \
+  --result_file log/detectiondiffusion/result.pkl \
+  --visualize result \
+  --output_dir result_pictures
+```
+
+Rendered images are saved to `result_pictures/`.

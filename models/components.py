@@ -57,7 +57,7 @@ class TextEncoder(nn.Module):
     CLIP-based text encoder for text prompt feature extraction.
     Freezes pre-trained weights to avoid overfitting.
     """
-    def __init__(self, device):
+    def __init__(self, device, checkpoint_path=None):
         super(TextEncoder, self).__init__()
         self.device = device
         self.clip_model, _, _ = open_clip.create_model_and_transforms(
@@ -65,14 +65,27 @@ class TextEncoder(nn.Module):
         )
         
         # Load local pre-trained CLIP weights
-        local_model_path = "../pre-trained_model/open_clip_pytorch_model.bin"
-        state_dict = torch.load(local_model_path, map_location=self.device)
+        if checkpoint_path is None:
+            raise ValueError(
+                "CLIP checkpoint is required. Set model.clip_model_path or "
+                "the PTN_CLIP_WEIGHTS environment variable."
+            )
+        state_dict = torch.load(
+            checkpoint_path, map_location=self.device, weights_only=True
+        )
         self.clip_model.load_state_dict(state_dict)
 
         # Freeze all CLIP parameters
         for param in self.clip_model.parameters():
             param.requires_grad = False
         self.clip_model.eval()
+
+    def train(self, mode=True):
+        # The encoder is frozen and must remain in evaluation mode even when
+        # the parent PTN-Net module enters training mode.
+        super().train(False)
+        self.clip_model.eval()
+        return self
 
     def forward(self, texts):
         """
@@ -136,16 +149,13 @@ class PointNetPlusPlus(nn.Module):
 
 class TransformerBlock(nn.Module):
     """
-    Transformer block with self-attention + cross-attention + MLP architecture.
-    Used for multi-modal feature fusion in the pose estimation pipeline.
+    Transformer block with self-attention + MLP architecture.
+    Used for independent feature encoding in the pose estimation pipeline.
     """
     def __init__(self, d_model=128, nhead=4):
         super().__init__()
         self.norm1 = nn.LayerNorm(d_model)
         self.self_attn = nn.MultiheadAttention(d_model, nhead, batch_first=True)
-        
-        # Cross-attention branch for multi-modal fusion
-        self.norm_cross = nn.LayerNorm(d_model)
         self.cross_attn = nn.MultiheadAttention(d_model, nhead, batch_first=True)
         
         # MLP feed-forward branch
@@ -156,13 +166,12 @@ class TransformerBlock(nn.Module):
             nn.Linear(4*d_model, d_model)
         )
         
-    def forward(self, x, cross_modes):
+    def forward(self, x, qk):
         """
         Args:
             x: Input sequence features, shape [B, Seq_len, D]
-            cross_modes: Cross-modal context features, shape [B, Context_len, D]
         Returns:
-            Fused features, shape [B, Seq_len, D]
+            Encoded features, shape [B, Seq_len, D]
         """
         # Self-attention
         residual = x
@@ -170,12 +179,11 @@ class TransformerBlock(nn.Module):
         x_self, _ = self.self_attn(x, x, x)
         x = residual + x_self
         
-        # Cross-modal attention
-        shortcut = x
-        x_cross = self.norm_cross(x)
-        x_cross, _ = self.cross_attn(x_cross, cross_modes, cross_modes)
-        x = shortcut + x_cross
-        
+        residual = x
+        x_cross = self.norm1(x)
+        x_cross, _ = self.cross_attn(x_cross, qk, qk)
+        x = residual + x_cross
+
         # MLP
         residual = x
         x = self.norm2(x)
@@ -183,153 +191,143 @@ class TransformerBlock(nn.Module):
         return x
 
 
-class OutputFusion(nn.Module):
+
+# ============================================================
+# GeometricRefinement：逐点几何特征修正（Top-K 余弦相似度平均）
+# ============================================================
+
+class GeometricRefinement(nn.Module):
     """
-    Final fusion head to map fused features to 7-DOF pose noise.
-    Outputs 7-dimensional vector (quaternion + translation).
+    基于逐点余弦相似度的 Top-K 特征聚合模块。
+
+    对每个点的特征向量，计算其与所有其他点的余弦相似度，取相似度最高的 K 个点
+    （含自身），用它们的特征向量平均值替代原始特征。
+
+    Args:
+        K: Top-K 数量（默认 5，包含自身）
     """
-    def __init__(self, d_model=128):
+    def __init__(self, K=5):
         super().__init__()
-        self.fc = nn.Linear(3 * d_model, 7)
-        
-    def forward(self, x):
+        self.K = K
+
+    def forward(self, point_features):
         """
         Args:
-            x: Fused sequence features, shape [B, 3, d_model]
+            point_features: (B, N, D) 逐点特征
         Returns:
-            7-DOF pose noise, shape [B, 7]
+            refined: (B, N, D) 修正后的逐点特征
         """
-        return self.fc(x.flatten(1))
+        B, N, D = point_features.shape
 
+        # 1. L2 归一化 → 余弦相似度矩阵
+        feat_norm = F.normalize(point_features, dim=-1)              # (B, N, D)
+        sim_matrix = torch.bmm(feat_norm, feat_norm.transpose(1, 2)) # (B, N, N)
 
-class NoiseMixModule(nn.Module):
-    """
-    NoiseCutMix module for diffusion training (follows paper formulation).
-    Performs element-wise noise mixing using binary masks and Beta distribution.
-    Designed for 7-DOF pose noise (quaternion + translation).
-    """
-    def __init__(self, noise_dim=7, alpha=1.0):
-        super().__init__()
-        self.noise_dim = noise_dim
-        self.alpha = alpha
+        # 2. Top-K 索引（含自身，对角线上相似度=1，必在前K）
+        _, topk_idx = torch.topk(sim_matrix, k=min(self.K, N), dim=-1)  # (B, N, K)
 
-    def generate_mask_and_lambda(self, batch_size, device):
-        """
-        Generate binary mask and mixing ratio lambda from Beta distribution.
-        Returns:
-            mask: Binary mask, shape [B, noise_dim, 1]
-            lam: Mixing ratio, shape [B]
-        """
-        lam = torch.distributions.Beta(self.alpha, self.alpha).sample((batch_size,)).to(device)
-        mask = torch.ones((batch_size, self.noise_dim), device=device)
-        
-        for i in range(batch_size):
-            num_zero_dims = int(self.noise_dim * (1 - lam[i]))
-            zero_dims = torch.randperm(self.noise_dim, device=device)[:num_zero_dims]
-            mask[i, zero_dims] = 0
-        return mask.unsqueeze(-1), lam
+        # 3. 用高级索引直接收集 Top-K 特征，避免物化 (B, N, N, D) 中间张量
+        K = topk_idx.shape[-1]  # = min(self.K, N)，与 topk 一致
+        batch_idx = torch.arange(B, device=point_features.device).view(B, 1, 1).expand(-1, N, K)  # (B, N, K)
+        topk_feat = point_features[batch_idx, topk_idx]  # (B, N, K, D)
 
-    def forward(self, noise_A, noise_B):
-        """
-        Mix two noise tensors following paper formula: ε = M⊙ε_A + (1-M)⊙ε_B
-        Args:
-            noise_A: First noise branch output, shape [B, 7]
-            noise_B: Second noise branch output, shape [B, 7]
-        Returns:
-            mixed_noise: Fused noise for diffusion loss
-        """
-        if self.training:
-            batch_size = noise_A.shape[0]
-            device = noise_A.device
-            mask, lam = self.generate_mask_and_lambda(batch_size, device)
-            mixed_noise = mask * noise_A.unsqueeze(-1) + (1 - mask) * noise_B.unsqueeze(-1)
-            return mixed_noise.squeeze(-1)
-        return noise_A
+        # 4. 平均聚合
+        refined = topk_feat.mean(dim=2)  # (B, N, D)
+        return refined
 
 
 class PoseNet(nn.Module):
     """
-    Dual-branch diffusion-based 6DoF pose estimation network.
-    Fuses point cloud, text, pose, and time features via two independent transformer branches.
-    Uses NoiseCutMix for robust diffusion training.
+    Probabilistic diffusion pose estimation — univariate Gaussian parameterization.
+    Replaces deterministic noise prediction with distribution parameterization:
+    each dimension independently predicts μ and log(σ²).
+    Training: CRPS (Continuous Ranked Probability Score) replaces MSE.
+    Inference: ε ~ N(μ, diag(σ²)), stochastic sampling from predicted distribution.
+
+    Token sequences:
+        x1: [cloud+conf, g, time]   (3 tokens, cross-attn from x2)
+        x2: [text, g, time]          (3 tokens, cross-attn from x1)
     """
-    def __init__(self, d_model=128, num_layers=1):
+    def __init__(self, d_model=128, num_layers=2, nhead=4):
         super().__init__()
         # Feature embedding layers
-        self.cloud_embed = nn.Sequential(nn.Linear(1024, d_model), nn.LayerNorm(d_model))
+        self.cloud_embed = nn.Sequential(nn.Linear(1024 + 512, d_model), nn.LayerNorm(d_model))
         self.text_embed = nn.Sequential(nn.Linear(512, d_model), nn.LayerNorm(d_model))
-        self.pose_embed = nn.Sequential(nn.Linear(7, d_model), nn.LayerNorm(d_model))
+        self.g_embed = nn.Sequential(nn.Linear(6, d_model), nn.LayerNorm(d_model))
         self.time_embed = nn.Sequential(
-            SinusoidalPositionEmbeddings(d_model//2),
-            nn.Linear(d_model//2, d_model)
+            SinusoidalPositionEmbeddings(d_model // 2),
+            nn.Linear(d_model // 2, d_model)
         )
-        
-        # Dual independent fusion FC layers
-        self.fc_branch1 = nn.Linear(3*d_model, 3*d_model)
-        self.fc_branch2 = nn.Linear(3*d_model, 3*d_model)
-        
-        # Cross-modal projection layers for transformer compatibility
-        self.cross_proj1 = nn.Linear(1024 + 7 + d_model, d_model)
-        self.cross_proj2 = nn.Linear(512 + 7 + d_model, d_model)
-        
-        # Dual independent transformer encoders
-        self.transformer_branch1 = nn.ModuleList([TransformerBlock(d_model) for _ in range(num_layers)])
-        self.transformer_branch2 = nn.ModuleList([TransformerBlock(d_model) for _ in range(num_layers)])
-        
-        # Dual independent output heads
-        self.output_branch1 = OutputFusion(d_model)
-        self.output_branch2 = OutputFusion(d_model)
-        
-        # Noise fusion module
-        self.noise_mix = NoiseMixModule(noise_dim=7)
+
+        # Transformer encoders
+        self.transformer1 = nn.ModuleList(
+            [TransformerBlock(d_model, nhead) for _ in range(num_layers)]
+        )
+        self.transformer2 = nn.ModuleList(
+            [TransformerBlock(d_model, nhead) for _ in range(num_layers)]
+        )
+
+        # === Dual-branch probabilistic heads: each outputs μ(6D) + log_var(6D) ===
+        self.mu_head1 = nn.Linear(3 * d_model, 6)       # cloud branch μ
+        self.mu_head2 = nn.Linear(3 * d_model, 6)       # text  branch μ
+        self.logvar_head1 = nn.Linear(3 * d_model, 6)   # cloud branch log(σ²)
+        self.logvar_head2 = nn.Linear(3 * d_model, 6)   # text  branch log(σ²)
+
+        # log_var head bias init to -2.0 → σ ≈ exp(-1.0) ≈ 0.37 (reasonable initial noise scale)
+        nn.init.constant_(self.logvar_head1.bias, -2.0)
+        nn.init.constant_(self.logvar_head2.bias, -2.0)
+
+        # === Joint gating: bilateral concat → single layer → sigmoid → w & (1-w) ===
+        self.joint_gate = nn.Linear(6 * d_model, 6)     # sees both branches, outputs per-dim weight
 
     def forward(self, g, c, t, context_mask, _t):
         """
-        Forward pass for dual-branch pose diffusion model.
         Args:
-            g: Input pose, shape [B, 7]
-            c: Point cloud global feature, shape [B, 1024]
-            t: Text CLIP feature, shape [B, 512]
-            context_mask: Multi-modal mask, shape [B, 1]
-            _t: Diffusion timestep, shape [B]
+            g:            Noisy 6D pose, [B, 6]  (axis-angle 3 + translation 3)
+            c:            Point cloud global feature, [B, 1536] (1024 + 512 conf)
+            t:            Text feature, [B, 512]
+            context_mask: 0/1 mask, [B, 1]
+            _t:           Normalized time step, [B]
         Returns:
-            mixed_noise: Fused 7-DOF pose noise, shape [B, 7]
+            mu:      Predicted noise mean,      [B, 6]
+            log_var: Predicted noise log-variance, [B, 6]  (σ² = exp(log_var))
         """
-        # Generate multi-modal embeddings
-        c_emb = self.cloud_embed(c * context_mask).unsqueeze(1)  # [B, 1, d_model]
-        t_emb = self.text_embed(t * context_mask).unsqueeze(1)  # [B, 1, d_model]
-        g_emb = self.pose_embed(g.float()).unsqueeze(1)         # [B, 1, d_model]
-        time_emb = self.time_embed(_t).unsqueeze(1)             # [B, 1, d_model]
-        
-        # Construct dual feature sequences
-        seq1 = torch.cat([c_emb, g_emb, time_emb], dim=1)  # Cloud branch: [B, 3, d_model]
-        seq2 = torch.cat([t_emb, g_emb, time_emb], dim=1)  # Text branch: [B, 3, d_model]
-        
-        # Dual FC fusion
-        seq1_mixed = self.fc_branch1(seq1.flatten(1)).reshape(seq1.shape)
-        seq2_mixed = self.fc_branch2(seq2.flatten(1)).reshape(seq2.shape)
-        
-        # Generate cross-modal context features
-        cross1 = torch.cat([c, g, time_emb.squeeze(1)], dim=1)
-        cross1 = self.cross_proj1(cross1).unsqueeze(1)  # [B, 1, d_model]
-        
-        cross2 = torch.cat([t, g, time_emb.squeeze(1)], dim=1)
-        cross2 = self.cross_proj2(cross2).unsqueeze(1)  # [B, 1, d_model]
-        
-        # Dual transformer encoding
-        x1 = seq1_mixed
-        for layer in self.transformer_branch1:
-            x1 = layer(x1, cross1)
-        
-        x2 = seq2_mixed
-        for layer in self.transformer_branch2:
-            x2 = layer(x2, cross2)
-        
-        # Dual branch noise prediction
-        noise1 = self.output_branch1(x1)
-        noise2 = self.output_branch2(x2)
-        
-        # Noise fusion via NoiseCutMix
-        mixed_noise = self.noise_mix(noise1, noise2)
-        
-        return mixed_noise
+        g = g.float()
+
+        # ===== 1. Embeddings =====
+        c_emb    = self.cloud_embed(c * context_mask).unsqueeze(1)   # [B, 1, d]
+        t_emb    = self.text_embed(t * context_mask).unsqueeze(1)    # [B, 1, d]
+        g_emb    = self.g_embed(g).unsqueeze(1)                      # [B, 1, d]
+        time_emb = self.time_embed(_t).unsqueeze(1)                  # [B, 1, d]
+
+        # ===== 2. Build token sequences =====
+        x1  = torch.cat([c_emb, g_emb, time_emb], dim=1)            # [B, 3, d]
+        x2  = torch.cat([t_emb, g_emb, time_emb], dim=1)            # [B, 3, d]
+        qk1 = torch.cat([t_emb, g_emb, time_emb], dim=1)            # x1's cross-attn source
+        qk2 = torch.cat([c_emb, g_emb, time_emb], dim=1)            # x2's cross-attn source
+
+        # ===== 3. Transformer encoding =====
+        for block1, block2 in zip(self.transformer1, self.transformer2):
+            x1 = block1(x1, qk1)
+            x2 = block2(x2, qk2)
+
+        # ===== 4. Dual-branch probabilistic prediction + sigmoid gate fusion =====
+        x1_flat = x1.flatten(1)                                      # [B, 3*d]
+        x2_flat = x2.flatten(1)                                      # [B, 3*d]
+
+        # Each branch predicts μ and log_var
+        mu1 = self.mu_head1(x1_flat)                                 # [B, 6]
+        mu2 = self.mu_head2(x2_flat)                                 # [B, 6]
+        lv1 = self.logvar_head1(x1_flat)                             # [B, 6]
+        lv2 = self.logvar_head2(x2_flat)                             # [B, 6]
+
+        # Joint gating: bilateral concat → single layer → sigmoid → w & (1-w)
+        joint = torch.cat([x1_flat, x2_flat], dim=-1)                # [B, 6*d]
+        w = torch.sigmoid(self.joint_gate(joint))                    # [B, 6] cloud branch weight
+        # w ∈ (0,1): cloud权重越高，融合结果越偏向cloud分支的预测
+
+        # Per-dim weighted fusion: mu = w·μ1 + (1-w)·μ2, log_var同理
+        mu      = w * mu1 + (1 - w) * mu2                            # [B, 6]
+        log_var = w * lv1 + (1 - w) * lv2                            # [B, 6]
+
+        return mu, log_var

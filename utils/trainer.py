@@ -1,279 +1,270 @@
-import os
 import torch
-import matplotlib.pyplot as plt
+import torch.distributed as dist
 from tqdm import tqdm
 from os.path import join as opj
-from utils import *
-from torch.optim.lr_scheduler import OneCycleLR, CosineAnnealingWarmRestarts
+import numpy as np
+from scipy.spatial.transform import Rotation as R
 
 DEVICE = torch.device('cuda')
+
+# Official affordance label list (copied from evaluate_results.py)
+AFFORDANCE_LIST = [
+    'grasp to pour', 'grasp to stab', 'stab', 'pourable', 'lift',
+    'wrap_grasp', 'listen', 'contain', 'displaY', 'grasp to cut',
+    'cut', 'wear', 'openable', 'grasp'
+]
+
+
+class DummyLogger(object):
+    """非主进程的静默 logger。"""
+    def cprint(self, *args, **kwargs): pass
+    def __getattr__(self, name):
+        return lambda *args, **kwargs: None
+
 
 class Trainer(object):
     def __init__(self, cfg, running):
         super().__init__()
         self.cfg = cfg
         self.logger = running['logger']
-        self.model = running["model"]
+        self.model = running["model"]                              # DDP-wrapped
         self.dataset_dict = running["dataset_dict"]
         self.loader_dict = running["loader_dict"]
         self.train_loader = self.loader_dict.get("train_loader", None)
-        
-        # 初始化优化器（支持分层学习率）
-        self._init_optimizer()
-        
-        # 学习率调度器
-        self._init_scheduler()
-        
-        # 训练状态初始化
+        self.val_loader = self.loader_dict.get("val_loader", None)
+        self.local_rank = running.get("local_rank", 0)
+        self.world_size = running.get("world_size", 1)
+        self.is_main = running.get("is_main", True)
+
+        # 访问底层模型（DDP 下用 .module）
+        self.raw_model = self.model.module if hasattr(self.model, 'module') else self.model
+
+        # 优化器 & 调度器（由 train.py 调用 build_optimizer 构建后传入）
+        self.optimizer_dict = running["optim_dict"]
+        self.optimizer = self.optimizer_dict.get("optimizer", None)
+        self.scheduler = self.optimizer_dict.get("scheduler", None)
+
         self.epoch = 0
-        self.best_loss = float('inf')
-        self.best_epoch = 0
-        
-        # BN动量配置
+        self.best_score = -float('inf')
         self.bn_momentum = self.cfg.training_cfg.get('bn_momentum', None)
-        
-        # 梯度裁剪配置
+
+        # 仅最后 N 个 epoch 做验证（减少开销）
+        EPOCH = self.cfg.training_cfg.epoch
+        self.val_start_epoch = self.cfg.training_cfg.get('val_start_epoch', EPOCH - 30)
+
+        # 预缓存背景文本特征（常数，避免每 batch 编码）
+        bg_text = self.raw_model.background_text
+        with torch.no_grad():
+            self.cached_bg_feat = self.raw_model.text_encoder([bg_text])
+
+        # 验证采样数（默认 200，避免扩散推理太慢）
+        self.n_sample_val = self.cfg.training_cfg.get('n_sample_val', 200)
+        self.guide_w1 = self.cfg.training_cfg.get('guide_w1', 0.2)
+        self.guide_w2 = self.cfg.training_cfg.get('guide_w2', 0.2)
+        self.pose_loss_weight = self.cfg.training_cfg.get('pose_loss_weight', 3.0)
+
+        # Checkpoint selection uses validation data only. The test split is
+        # held out for the final evaluation performed by detect.py.
+        self.val_dataset = self.dataset_dict.get('val_set', None)
         self.grad_clip = self.cfg.training_cfg.get('grad_clip', None)
-        if self.grad_clip:
-            self.logger.cprint(f"Gradient clipping enabled: {self.grad_clip}")
-        
-        # 学习率历史记录
-        self.lr_history = []
-        
-        # 检查点路径
-        self.checkpoint_path = opj(self.cfg.log_dir, 'best_model.pth')
-    
-    def _init_optimizer(self):
-        """初始化分层优化器"""
-        # 获取分层参数
-        cross_attn_params = []
-        cond_proj_params = []
-        base_params = []
-        for name, param in self.model.named_parameters():
-            if 'cross_attn' in name:
-                cross_attn_params.append(param)
-            elif 'cond_proj' in name:
-                cond_proj_params.append(param)
-            else:
-                base_params.append(param)
-        
-        # 从配置获取学习率设置
-        optimizer_cfg = self.cfg.optimizer
-        layer_wise_lr = optimizer_cfg.get('layer_wise_lr', {})
-        
-        # 构建参数组
-        param_groups = [
-            {'params': cross_attn_params, 
-             'lr': layer_wise_lr.get('cross_attn', 1e-4)},
-            {'params': cond_proj_params,
-             'lr': layer_wise_lr.get('cond_proj', 5e-4)},
-            {'params': base_params,
-             'lr': layer_wise_lr.get('default', 3e-4)}
-        ]
-        
-        # 初始化优化器
-        if optimizer_cfg['type'] == 'adamw':
-            self.optimizer = torch.optim.AdamW(
-                param_groups,
-                lr=optimizer_cfg['lr'],
-                betas=optimizer_cfg['betas'],
-                weight_decay=optimizer_cfg['weight_decay']
-            )
-        else:
-            raise ValueError(f"Unsupported optimizer: {optimizer_cfg['type']}")
-    
-    def _init_scheduler(self):
-        """初始化学习率调度器"""
-        scheduler_cfg = self.cfg.get('scheduler', None)
-        if scheduler_cfg is None:
-            self.logger.cprint("No scheduler configured. Proceeding without scheduler.")
-            self.scheduler = None
-            return
-        if scheduler_cfg['type'] == 'onecycle':
-            total_steps = self.cfg.training_cfg['epoch'] * len(self.train_loader)
-            self.scheduler = OneCycleLR(
-                self.optimizer,
-                max_lr=scheduler_cfg['max_lr'],
-                total_steps=total_steps,
-                pct_start=scheduler_cfg.get('pct_start', 0.3)
-            )
-            self.step_per_batch = True
-        elif scheduler_cfg['type']  == 'cosine':
-            # 检查必要参数存在
-            missing = [p for p in ['T_max', 'eta_min'] if p not in scheduler_cfg]
-            if missing:
-                raise ValueError(f"Missing required params {missing} for cosine scheduler")
-        
-            # 初始化基础余弦退火
-            self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-                self.optimizer,
-                T_max=scheduler_cfg['T_max'],
-                eta_min=scheduler_cfg['eta_min']
-            )
-            self.step_per_batch = False  # 按epoch更新
-        else:
-            self.scheduler = None
-        
-        if self.scheduler:
-            self.logger.cprint(f"Initialized {scheduler_cfg['type'] } scheduler with params: {scheduler_cfg}")
-   
+
+    # ============================================================
+    # 训练一个 epoch
+    # ============================================================
+
     def train(self):
         self.model.train()
-        self.logger.cprint(f"Epoch {self.epoch} start training...")
-        pbar = tqdm(self.train_loader)
-        
-        total_afford_loss = 0.0
+        if hasattr(self.raw_model, 'set_epoch'):
+            self.raw_model.set_epoch(self.epoch)
+
+        # DDP: 设置 epoch 确保每轮 shuffle 不同
+        if hasattr(self.train_loader, 'sampler') and hasattr(self.train_loader.sampler, 'set_epoch'):
+            self.train_loader.sampler.set_epoch(self.epoch)
+
+        if self.is_main:
+            self.logger.cprint(f"Epoch({self.epoch}) begin training........")
+
+        pbar = self.train_loader if not self.is_main else tqdm(self.train_loader)
+
+        total_aff_loss = 0.0
         total_pose_loss = 0.0
-        total_pose_grad_norm = 0.0  # 新增：梯度统计变量
-        max_pose_grad = 0.0         # 新增：梯度统计变量
-        
-        # 记录初始学习率
-        current_lr = self.optimizer.param_groups[0]['lr']
-        self.lr_history.append(current_lr)
-        
-        for batch_idx, (_, _, xyz, text, afford_label, rot, trans) in enumerate(pbar):
-            # 数据预处理
-            xyz = xyz.float().to(DEVICE)
-            rot = rot.float().to(DEVICE)
-            trans = trans.float().to(DEVICE)
-            afford_label = afford_label.squeeze().long().to(DEVICE)
-            g = torch.cat((rot, trans), dim=1)
-            
-            # 梯度清零
+        num_batches = 0
+
+        for _, _, xyz, text, affordance_label, rotation, translation in pbar:
             self.optimizer.zero_grad()
-            
-            # 前向计算
-            afford_loss, pose_loss = self.model(xyz, text, afford_label, g)
-            total_loss = afford_loss + pose_loss
-            
-            # 反向传播
-            total_loss.backward()
-             # ===================== 新增梯度监控代码 =====================
-            pose_grad_norms = []
-            pose_grad_max = []
-            for name, param in self.model.posenet.named_parameters():
-                if param.grad is not None:
-                    grad_norm = param.grad.data.norm(2).item()   # L2范数
-                    grad_max = param.grad.data.abs().max().item() # 最大绝对值
-                    pose_grad_norms.append(grad_norm)
-                    pose_grad_max.append(grad_max)
-        
-            # 计算统计量
-            batch_grad_norm = sum(pose_grad_norms) if pose_grad_norms else 0.0
-            batch_grad_max = max(pose_grad_max) if pose_grad_max else 0.0
-            total_pose_grad_norm += batch_grad_norm
-            max_pose_grad = max(max_pose_grad, batch_grad_max)
-            # ============================================================
-            # 梯度裁剪
-            if self.grad_clip:
+
+            xyz = xyz.float().to(self.local_rank)
+            rotation = rotation.float().to(self.local_rank)
+            translation = translation.float().to(self.local_rank)
+            affordance_label = affordance_label.reshape(-1).long().to(self.local_rank)
+            g = torch.cat((rotation, translation), dim=1)
+
+            # ---- 文本编码（CLIP frozen，no_grad）----
+            with torch.no_grad():
+                text_feat_fore = self.raw_model.text_encoder(list(text))
+                # 复用预缓存的背景特征
+                text_feat_back = self.cached_bg_feat.repeat(xyz.shape[0], 1)
+
+            affordance_loss, pose_loss = self.model(
+                xyz, affordance_label, g, text_feat_fore, text_feat_back
+            )
+            loss = affordance_loss + self.pose_loss_weight * pose_loss
+            loss.backward()
+
+            if self.grad_clip is not None:
                 torch.nn.utils.clip_grad_norm_(
                     self.model.parameters(),
-                    max_norm=self.grad_clip['max_norm'],
-                    norm_type=2
+                    max_norm=float(self.grad_clip.get('max_norm', 1.0)),
+                    norm_type=float(self.grad_clip.get('norm_type', 2.0)),
                 )
-            
-            # 参数更新
+
+            aff_l = affordance_loss.item()
+            pose_l = pose_loss.item()
+            total_aff_loss += aff_l
+            total_pose_loss += pose_l
+            num_batches += 1
+
+            if self.is_main:
+                pbar.set_description(f'Afford loss: {aff_l:.5f}, Pose loss: {pose_l:.5f}')
+
             self.optimizer.step()
-            
-            # 按batch更新学习率
-            if self.scheduler and self.step_per_batch:
-                self.scheduler.step()
-                current_lr = self.scheduler.get_last_lr()[0]
-                self.lr_history[-1] = current_lr  # 更新当前epoch的lr
-            
-            # 统计信息
-            total_afford_loss += afford_loss.item()
-            total_pose_loss += pose_loss.item()
-            
-            # 更新进度条 (增加梯度显示)
-            pbar.set_description(
-                f"Afford: {afford_loss.item():.4f} | "
-                f"Pose: {pose_loss.item():.4f} | "
-                f"GradN: {batch_grad_norm:.1e} | "  # 当前batch梯度范数
-                f"GradM: {batch_grad_max:.1e} | "   # 当前batch最大梯度
-                f"LR: {current_lr:.2e}"
-            )
-        
-        # 按epoch更新学习率
-        if self.scheduler and not self.step_per_batch:
+
+        if self.scheduler is not None:
             self.scheduler.step()
-            current_lr = self.scheduler.get_last_lr()[0]
-            self.lr_history.append(current_lr)
-        
-        # 计算平均损失
-        avg_afford = total_afford_loss / len(self.train_loader)
-        avg_pose = total_pose_loss / len(self.train_loader)
-        
-        # BN动量更新
-        if self.bn_momentum:
-            self.model.apply(lambda m: self.bn_momentum(m, self.epoch))
-        
-        # 保存检查点
-        self._save_checkpoint(avg_afford + avg_pose)
-        # 计算平均梯度统计 (epoch级别)
-        avg_grad_norm = total_pose_grad_norm / len(self.train_loader)
-        # 输出日志
-        log_str = (f"Epoch {self.epoch} | "
-                   f"Afford: {avg_afford:.4f} | Pose: {avg_pose:.4f} | "
-                   f"LR: {current_lr:.2e} |"
-                   f"Avg Norm: {avg_grad_norm:.1e} | "
-                f"Max Grad: {max_pose_grad:.1e}")
-        self.logger.cprint(log_str)
-        
-        self.epoch += 1
-    
-    def _save_checkpoint(self, current_loss):
-        """保存模型检查点"""
-        # 保存当前模型
-        torch.save({
-            'epoch': self.epoch,
-            'model_state': self.model.state_dict(),
-            'optimizer': self.optimizer.state_dict(),
-            'scheduler': self.scheduler.state_dict() if self.scheduler else None,
-            'best_loss': self.best_loss,
-        }, opj(self.cfg.log_dir, 'latest_checkpoint.pth'))
-        
-        # 保存最佳模型
-        if current_loss < self.best_loss:
-            self.best_loss = current_loss
-            self.best_epoch = self.epoch
-            torch.save({
-                'epoch': self.epoch,
-                'model_state': self.model.state_dict(),
-                'metrics': {'loss': current_loss}
-            }, self.checkpoint_path)
-            self.logger.cprint(f"Saved best model at epoch {self.epoch} with loss {current_loss:.4f}")
-    
-    def plot_learning_curve(self):
-        """生成学习曲线图"""
-        plt.figure(figsize=(12, 6))
-        
-        # 学习率曲线
-        plt.subplot(1, 2, 1)
-        plt.plot(self.lr_history, 'b-o')
-        plt.title('Learning Rate Schedule')
-        plt.xlabel('Epoch')
-        plt.ylabel('Learning Rate')
-        
-        # 损失曲线（需记录历史）
-        # 注：需要在类中添加loss_history属性并记录
-        plt.subplot(1, 2, 2)
-        plt.plot(self.loss_history, 'r-')
-        plt.title('Training Loss')
-        plt.xlabel('Epoch')
-        plt.ylabel('Loss')
-        
-        plt.savefig(opj(self.cfg.log_dir, 'training_curves.png'))
-        plt.close()
-    
+        if self.bn_momentum is not None:
+            self.raw_model.apply(lambda m: self.bn_momentum(m, self.epoch))
+
+        if self.is_main:
+            avg_aff = total_aff_loss / num_batches
+            avg_pose = total_pose_loss / num_batches
+            outstr = f"\nEpoch {self.epoch}, Avg Afford loss: {avg_aff:.5f}, Avg Pose loss: {avg_pose:.5f}"
+            self.logger.cprint(outstr)
+            if self.cfg.training_cfg.get('save_checkpoints', True):
+                print('Saving latest checkpoint')
+                torch.save(self.raw_model.state_dict(), opj(self.cfg.log_dir, 'current_model.t7'))
+
+    # ============================================================
+    # 验证 + 评估（仅在主进程运行）
+    # ============================================================
+
+    def _validate(self):
+        """单轮验证：按 shape 去重后逐 shape+affordance 跑 detect_and_sample，收集结果后算 mIoU/mCR。
+        val_loader 中的记录是 shape×affordance×pose 三重展开的，同一个 shape 的同一个 affordance 可能出现多次
+        （对应多个 pose）。这里直接从 val_dataset.all_data 内存分组收集所有 GT，然后每个唯一 (shape, affordance)
+        只跑一次扩散采样，大幅减少重复推理。
+        """
+        if not self.is_main or self.val_dataset is None:
+            return None
+
+        self.raw_model.eval()
+
+        # ----------------------------------------------------------
+        # 直接从 val_dataset.all_data 内存分组（避免遍历 DataLoader 的 2900 条解包开销）
+        # ----------------------------------------------------------
+        shape_data = {}  # shape_id → {coord, affordance→{labels[], poses[]}}
+        import torch as _torch
+        for item in self.val_dataset.all_data:
+            sid = item['shape_id']
+            coord_np = item['coordinate']  # (N, 3) float32
+            aff = item['affordance']
+            gt_l_np = item['affordance label']  # (N,) float
+            gt_r_rotvec = item['rotation']      # (3,)
+            gt_t = item['translation']          # (3,)
+
+            if sid not in shape_data:
+                shape_data[sid] = {
+                    'coord': _torch.from_numpy(coord_np).unsqueeze(0).float().to(self.local_rank),
+                    'affs': {}
+                }
+
+            if aff not in shape_data[sid]['affs']:
+                shape_data[sid]['affs'][aff] = {'labels': [], 'poses': []}
+
+            shape_data[sid]['affs'][aff]['labels'].append(gt_l_np)
+
+            gt_mat = np.eye(4)
+            gt_mat[:3, :3] = R.from_rotvec(gt_r_rotvec).as_matrix()
+            gt_mat[:3, 3] = gt_t
+            shape_data[sid]['affs'][aff]['poses'].append(gt_mat)
+
+        # ----------------------------------------------------------
+        # 第二遍：每个唯一 shape 的每个唯一 affordance 跑一次推理
+        # ----------------------------------------------------------
+        result = []
+        n_unique = sum(len(d['affs']) for d in shape_data.values())
+        self.logger.cprint(
+            f"Validation: {len(shape_data)} unique shapes, {n_unique} unique shape×affordance pairs "
+            f"(from {len(self.val_dataset.all_data)} raw records)"
+        )
+
+        with torch.no_grad():
+            for sid, sdata in tqdm(shape_data.items(), desc='Validating (unique shapes)'):
+                xyz = sdata['coord']  # (1, N, 3)
+
+                for aff, aff_data in sdata['affs'].items():
+                    # detect_and_sample 一次
+                    aff_pred, poses = self.raw_model.detect_and_sample(
+                        xyz, [aff], self.n_sample_val,
+                        self.guide_w1, self.guide_w2
+                    )
+                    # aff_pred: (1,) → int; poses: (n_sample, 6)
+
+                    # 构建 evaluate_results 格式的条目（每个 affordance 出现在多个 pose 时只存一份 GT label + 所有 pose）
+                    result.append({
+                        'affordance': [aff],
+                        'full_shape': {
+                            'label': {aff: aff_data['labels'][0]}  # 同一个 shape+affordance 的 label 都相同
+                        },
+                        'pose': {
+                            aff: aff_data['poses']  # 该 affordance 的所有 GT pose 矩阵
+                        },
+                        'result': {
+                            aff: (aff_pred.squeeze(), poses)
+                        }
+                    })
+
+        # ----------------------------------------------------------
+        # 评估
+        # ----------------------------------------------------------
+        from evaluate_results import affordance_eval as _aff_eval, pose_eval as _pose_eval
+
+        mIoU, Acc, mAcc = _aff_eval(AFFORDANCE_LIST, result)
+        mESM, mCR = _pose_eval(result)
+
+        self.raw_model.train()
+        return mIoU, Acc, mAcc, mESM, mCR
+
+    # ============================================================
+    # 全局训练循环
+    # ============================================================
+
     def run(self):
-        """主训练循环"""
-        try:
-            total_epochs = self.cfg.training_cfg['epoch']
-            while self.epoch < total_epochs:
-                self.train()
-        except KeyboardInterrupt:
-            self.logger.cprint("Training interrupted, saving final model...")
-        finally:
-            #self.plot_learning_curve()
-            self.logger.cprint(f"Best model at epoch {self.best_epoch} with loss {self.best_loss:.4f}")
+        EPOCH = self.cfg.training_cfg.epoch
+        while self.epoch < EPOCH:
+            self.train()
+
+            # 仅最后 30 epoch 做验证（减少开销）
+            if self.epoch >= self.val_start_epoch:
+                metrics = self._validate()
+                if metrics is not None:
+                    mIoU, Acc, mAcc, mESM, mCR = metrics
+                    score = 0.5 * mIoU + mCR - mESM
+
+                    self.logger.cprint(
+                        f"Epoch {self.epoch} Validation — "
+                        f"mIoU: {mIoU:.4f}, Acc: {Acc:.4f}, mAcc: {mAcc:.4f}, "
+                        f"mESM: {mESM:.4f}, mCR: {mCR:.4f}, Score(0.5mIoU+mCR-mESM): {score:.4f}"
+                    )
+
+                    if score > self.best_score:
+                        self.best_score = score
+                        self.logger.cprint(
+                            f">>> New best model! Score improved to {score:.4f}"
+                        )
+                        if self.cfg.training_cfg.get('save_checkpoints', True):
+                            torch.save(
+                                self.raw_model.state_dict(),
+                                opj(self.cfg.log_dir, 'best_model.t7')
+                            )
+
+            self.epoch += 1
